@@ -1,0 +1,48 @@
+{
+  "_comment": "Airtable base schema for BookLeaf AI Automation. Create these tables manually in Airtable UI, then paste your Base ID into .env",
+
+  "tables": {
+    "Leads": {
+      "fields": [
+        { "name": "Name",        "type": "singleLineText" },
+        { "name": "Email",       "type": "email" },
+        { "name": "Phone",       "type": "phoneNumber" },
+        { "name": "Status",      "type": "singleSelect",
+          "options": ["New", "Contacted", "Qualified", "Escalated", "Closed"] },
+        { "name": "Source",      "type": "singleSelect",
+          "options": ["Webhook", "Gmail", "Manual", "Form", "WhatsApp"] },
+        { "name": "Notes",       "type": "multilineText" },
+        { "name": "CreatedAt",   "type": "dateTime" },
+        { "name": "UpdatedAt",   "type": "dateTime" }
+      ]
+    },
+
+    "Conversations": {
+      "fields": [
+        { "name": "LeadID",      "type": "singleLineText",  "_note": "Airtable record ID from Leads table" },
+        { "name": "LeadEmail",   "type": "email" },
+        { "name": "UserMessage", "type": "multilineText" },
+        { "name": "AIResponse",  "type": "multilineText" },
+        { "name": "Intent",      "type": "singleSelect",
+          "options": ["FAQ", "LeadQualify", "Escalate", "Unknown"] },
+        { "name": "ModelUsed",   "type": "singleLineText" },
+        { "name": "LatencyMs",   "type": "number" },
+        { "name": "FlaggedForReview", "type": "checkbox" },
+        { "name": "Time_stamp",   "type": "dateTime" }
+      ]
+    },
+
+    "Tasks": {
+      "fields": [
+        { "name": "Title",       "type": "singleLineText" },
+        { "name": "Owner",       "type": "singleLineText" },
+        { "name": "DueDate",     "type": "date" },
+        { "name": "Priority",    "type": "singleSelect",
+          "options": ["Low", "Medium", "High", "Urgent"] },
+        { "name": "Status",      "type": "singleSelect",
+          "options": ["Todo", "In Progress", "Done"] },
+        { "name": "RelatedLead", "type": "singleLineText" }
+      ]
+    }
+  }
+}

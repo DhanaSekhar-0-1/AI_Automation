@@ -1,0 +1,69 @@
+version: "3.8"
+
+services:
+  # ── N8N Workflow Orchestrator ────────────────────────────────────────────────
+  n8n:
+    image: n8nio/n8n:latest
+    container_name: bookleaf_n8n
+    restart: unless-stopped
+    ports:
+      - "5678:5678"
+    environment:
+      - N8N_HOST=localhost
+      - N8N_PORT=5678
+      - N8N_PROTOCOL=http
+      - WEBHOOK_URL=http://localhost:5678/
+      - GENERIC_TIMEZONE=Asia/Kolkata
+      - N8N_BASIC_AUTH_ACTIVE=false   # set true + add user/pass for production
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./workflows:/home/node/workflows   # mount exported workflow JSONs
+    networks:
+      - bookleaf_net
+
+  # ── Ollama Local LLM Runtime ─────────────────────────────────────────────────
+  ollama:
+    image: ollama/ollama:latest
+    container_name: bookleaf_ollama
+    restart: unless-stopped
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama     # model weights persist here
+    # Uncomment the lines below if you have an NVIDIA GPU:
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+    networks:
+      - bookleaf_net
+
+  # ── Python App (webhook receiver + pipeline) ─────────────────────────────────
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: bookleaf_app
+    restart: unless-stopped
+    ports:
+      - "8000:8000"   # FastAPI webhook server
+      - "7860:7860"   # Gradio UI
+    env_file:
+      - .env
+    depends_on:
+      - ollama
+    volumes:
+      - .:/app
+    networks:
+      - bookleaf_net
+
+volumes:
+  n8n_data:
+  ollama_data:
+
+networks:
+  bookleaf_net:
+    driver: bridge

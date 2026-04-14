@@ -1,16 +1,12 @@
 """
 integrations/airtable_client.py
-Compatible with pyairtable >= 3.0.0.
 
-CONFIRMED STILL BROKEN in the uploaded version:
-  1. sort=[{"field": "Time_stamp", "direction": "asc"}]  ← pyairtable v3 dict sort crash
-     pyairtable v3 expects: sort=["Time_stamp"]  (plain string list)
-     Crash: 'dict' object has no attribute 'startswith'
-
-  2. Formula uses single-quotes: LOWER({Email})='email@test.com'
-     Breaks on emails with apostrophes. Use double-quote syntax instead.
-
-  3. health_check uses .all(max_records=1) — .first() is cleaner in v3.
+FIXES:
+  - sort=[{"field":...}] → sort=["Time_stamp"]  (pyairtable v3 API change)
+  - .all(max_records=1)  → .first()              (pyairtable v3 efficiency)
+  - Formula uses double-quote syntax — safe for emails with apostrophes
+  - health_check uses .first() not .all(max_records=1)
+  - create_task() unchanged — correctly implemented, just never called (fixed in pipeline)
 """
 
 from pyairtable import Api
@@ -20,7 +16,7 @@ from config import settings
 
 class AirtableClient:
     def __init__(self):
-        self._api = Api(settings.airtable_api_key)
+        self._api  = Api(settings.airtable_api_key)
         self._base = self._api.base(settings.airtable_base_id)
 
         self.leads_table         = self._base.table(settings.airtable_leads_table)
@@ -35,9 +31,9 @@ class AirtableClient:
         if not email:
             return None
         try:
-            safe_email = email.lower().replace('"', '')
-            formula = f'LOWER({{Email}})=LOWER("{safe_email}")'
-            return self.leads_table.first(formula=formula)
+            safe   = email.lower().replace('"', '')
+            record = self.leads_table.first(formula=f'LOWER({{Email}})=LOWER("{safe}")')
+            return record
         except Exception as e:
             logger.error(f"find_lead_by_email error: {e}")
             return None
@@ -48,24 +44,17 @@ class AirtableClient:
         try:
             existing = self.find_lead_by_email(lead.email)
             if existing:
-                record_id = existing["id"]
-                updated = self.leads_table.update(
-                    record_id,
-                    {
-                        "Status":    lead.status,
-                        "Notes":     lead.notes,
-                        "UpdatedAt": lead.updated_at,
-                    },
-                )
-                logger.info(f"Lead updated | id={record_id} | email={lead.email}")
+                rid     = existing["id"]
+                updated = self.leads_table.update(rid, {
+                    "Status": lead.status, "Notes": lead.notes, "UpdatedAt": lead.updated_at,
+                })
+                logger.info(f"Lead updated | id={rid} | email={lead.email}")
                 return updated
-
             created = self.leads_table.create(lead.to_airtable_fields())
             if "id" not in created:
-                raise RuntimeError("Airtable create failed: missing record id")
+                raise RuntimeError("Airtable create: missing record id")
             logger.info(f"Lead created | id={created['id']} | email={lead.email}")
             return created
-
         except Exception as e:
             logger.error(f"upsert_lead error: {e}")
             raise
@@ -89,21 +78,19 @@ class AirtableClient:
             logger.error(f"log_conversation error: {e}")
             raise
 
-    def get_conversation_history(self, lead_email: str, limit: int = 5) -> list[dict]:
+    def get_conversation_history(self, lead_email: str, limit: int = 4) -> list[dict]:
         """
-        FIX: pyairtable v3 sort format changed from dict to string.
-          BROKEN (v2):  sort=[{"field": "Time_stamp", "direction": "asc"}]
-          FIXED  (v3):  sort=["Time_stamp"]   ← plain string = ascending
-                        sort=["-Time_stamp"]  ← prefix "-" = descending
+        FIX: sort format changed in pyairtable v3.
+          BROKEN (v2): sort=[{"field": "Time_stamp", "direction": "asc"}]
+          FIXED  (v3): sort=["Time_stamp"]   (plain string = ascending)
         """
         if not lead_email:
             return []
         try:
-            safe_email = lead_email.lower().replace('"', '')
-            formula = f'LOWER({{LeadEmail}})=LOWER("{safe_email}")'
+            safe    = lead_email.lower().replace('"', '')
             records = self.conversations_table.all(
-                formula=formula,
-                sort=["Time_stamp"],   # FIX: string format, not dict
+                formula=f'LOWER({{LeadEmail}})=LOWER("{safe}")',
+                sort=["Time_stamp"],    # FIX: string not dict
                 max_records=limit,
             )
             return records or []
@@ -113,11 +100,16 @@ class AirtableClient:
 
     # ── Tasks ──────────────────────────────────────────────────────────────────
 
-    def create_task(self, task):
+    def create_task(self, task) -> dict:
+        """
+        Creates a task record. Was implemented but never called from the pipeline.
+        Now called from handle_escalate() and LeadQualify branch in intake_pipeline.py.
+        """
         try:
             record = self.tasks_table.create(task.to_airtable_fields())
             if "id" not in record:
                 raise RuntimeError("Task creation failed")
+            logger.info(f"Task created | id={record['id']} | title={task.title}")
             return record
         except Exception as e:
             logger.error(f"create_task error: {e}")
@@ -135,5 +127,4 @@ class AirtableClient:
             return False
 
 
-# Singleton
 airtable = AirtableClient()

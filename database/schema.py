@@ -54,8 +54,14 @@ class Conversation:
     model_used: str = ""
     latency_ms: int = 0
     flagged_for_review: bool = False
-    timestamp: str = field(default_factory=_now_iso)
-
+   #timestamp: str = field(default_factory=_now_iso)  
+    time_stamp: str = None  # ← ADD THIS
+    
+    def __post_init__(self):
+        """Auto-generate timestamp if not provided"""
+        if self.time_stamp is None:
+            self.time_stamp = datetime.now(timezone.utc).isoformat()
+            
     def to_airtable_fields(self) -> dict:
         return {
             "LeadID":           [self.lead_id] if self.lead_id else [],
@@ -66,7 +72,7 @@ class Conversation:
             "ModelUsed":        self.model_used,
             "LatencyMs":        self.latency_ms,
             "FlaggedForReview": self.flagged_for_review,
-            "Time_stamp":        self.timestamp,
+            "Time_stamp":        self.time_stamp,
         }
 
 
@@ -78,13 +84,13 @@ class Task:
     priority: TaskPriority = "Medium"
     status: TaskStatus = "Todo"
     related_lead: str = ""
+    task_type: str = "Follow-up"  # ← FIXED
 
     def to_airtable_fields(self) -> dict:
         return {
-            "Title":       self.title,
-            "Owner":       self.owner,
-            "DueDate":     self.due_date,
-            "Priority":    self.priority,
-            "Status":      self.status,
-            "RelatedLead": self.related_lead,
+            "Owner": self.title,
+            "DueDate": self.due_date,
+            "Status": self.status,
+            "RelatedLead": [self.related_lead] if self.related_lead else [],
+            "task_type": self.task_type,
         }

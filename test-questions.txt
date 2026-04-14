@@ -1,0 +1,24 @@
+
+FAQ keyword Questions:
+
+1)How much does publishing cost?
+2)What is the turnaround time for publishing my book?
+3)Do you provide an ISBN number?
+
+BERT semantic Questions:
+
+1)I want to publish my book
+2)I have a manuscript ready to publish
+3)How do I get started with publishing?
+
+Ollama LLM - phi3 model generation Questions:
+
+1)Can you tell me more about your services?
+2)I wrote a children's book, what are my options?
+3)Do you help with book cover design?
+
+Escalate Keyword Questions:
+
+1)I want to speak to a manager about my order
+2)I want a refund for my publishing package
+

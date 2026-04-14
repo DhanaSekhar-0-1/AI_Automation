@@ -1,20 +1,16 @@
 """
 ai/ollama_client.py
-Stable async Ollama client with retries and connection reuse.
-
-CONFIRMED STATE of uploaded version:
-  - self.client = httpx.AsyncClient(timeout=self.timeout) where self.timeout
-    is a single integer (180) — this sets ALL timeouts (connect, read, write, pool)
-    to 180s. So connect failures take 180s to detect instead of 5s.
 
 FIXES:
-  - Split into httpx.Timeout(connect=5s, read=180s, write=10s, pool=5s)
-    → connect=5s: Ollama-down detected in 5s, not 180s
-    → read=180s:  phi3/mistral on CPU gets full time to generate 256 tokens
-  - Reduced retries from 3 → 2, wait from (2,8) → (1,4) for faster fallback
-  - health_check uses explicit timeout=5.0 (not the generation timeout)
+  - keep_alive="10m" keeps model in RAM between requests (no reload cost)
+  - warmup_model() pre-loads model at startup with a 60s timeout (not 180s)
+    so it doesn't block the lifespan forever if Ollama is slow to respond
+  - _parse_response() made robust: handles both JSON and NDJSON, never raises
+  - generate() always returns a non-empty string — fallback guaranteed
+  - Retries: 2 attempts, wait (1,4)s for timeouts and connect errors only
 """
 
+import json
 import time
 import httpx
 from loguru import logger
@@ -29,7 +25,6 @@ import logging
 
 from config import settings
 
-
 FALLBACK_RESPONSE = (
     "Thank you for reaching out to BookLeaf Publishing! "
     "Our team will get back to you shortly. "
@@ -41,23 +36,35 @@ class OllamaClient:
     def __init__(self):
         self.base_url   = settings.ollama_base_url
         self.model      = settings.ollama_model
-        self.max_tokens = settings.ollama_max_tokens  # 256 — faster generation
+        self.max_tokens = settings.ollama_max_tokens   # 120
+        self.num_ctx    = settings.ollama_num_ctx       # 512
 
-        # Split timeouts: fast connect detection + generous read for generation
-        self._timeout = httpx.Timeout(
-            connect=5.0,    # fail fast if Ollama process isn't running
-            read=180.0,     # phi3/mistral on CPU: 35-90s typical, 180s max
-            write=10.0,
-            pool=5.0,
-        )
+        # connect=5s: fast-fail if Ollama is down
+        # read=180s:  phi3 on CPU needs up to 180s worst case
+        self._timeout = httpx.Timeout(connect=5.0, read=180.0, write=10.0, pool=5.0)
         self.client = httpx.AsyncClient(timeout=self._timeout)
 
     async def close(self):
-        """Called from FastAPI lifespan on shutdown — prevents fd leak."""
         await self.client.aclose()
-        logger.info("OllamaClient HTTP connection pool closed.")
+        logger.info("OllamaClient HTTP pool closed.")
 
-    # ── Retryable raw HTTP call ────────────────────────────────────────────────
+    def _parse_response(self, resp: httpx.Response) -> dict:
+        """
+        Robustly parse Ollama response.
+        Handles both single JSON and newline-delimited JSON (NDJSON).
+        Never raises — always returns a dict (possibly empty).
+        """
+        try:
+            return resp.json()
+        except Exception:
+            pass
+        try:
+            lines = [l.strip() for l in resp.text.strip().splitlines() if l.strip()]
+            if lines:
+                return json.loads(lines[-1])
+        except Exception:
+            pass
+        return {}
 
     @retry(
         stop=stop_after_attempt(2),
@@ -67,18 +74,9 @@ class OllamaClient:
         reraise=True,
     )
     async def _call_ollama(self, payload: dict) -> dict:
-        """
-        Isolated so tenacity can observe exceptions and apply real waits.
-        Previously exceptions were swallowed by generate() before tenacity saw them.
-        """
-        resp = await self.client.post(
-            f"{self.base_url}/api/generate",
-            json=payload,
-        )
+        resp = await self.client.post(f"{self.base_url}/api/generate", json=payload)
         resp.raise_for_status()
-        return resp.json()
-
-    # ── Public generate ────────────────────────────────────────────────────────
+        return self._parse_response(resp)
 
     async def generate(
         self,
@@ -86,89 +84,89 @@ class OllamaClient:
         system_prompt: str = "",
         temperature: float = 0.3,
     ) -> tuple[str, int]:
-        """
-        Returns (response_text, latency_ms).
-        Always returns a string — FALLBACK_RESPONSE on any error.
-        """
         payload = {
-            "model":  self.model,
-            "prompt": prompt,
-            "system": system_prompt,
-            "stream": False,
+            "model":      self.model,
+            "prompt":     prompt,
+            "system":     system_prompt,
+            "stream":     False,
+            "keep_alive": "10m",  # keep model loaded in RAM for 10 min
             "options": {
                 "temperature": temperature,
-                "num_predict": self.max_tokens,
+                "num_predict": self.max_tokens,  # 120 tokens max
+                "num_ctx":     self.num_ctx,      # 512 context window
             },
         }
-
         start = time.monotonic()
-
         try:
             data    = await self._call_ollama(payload)
             latency = int((time.monotonic() - start) * 1000)
-
-            text = data.get("response", "").strip()
+            text    = (data.get("response") or "").strip()
             if not text:
-                logger.warning("Ollama returned an empty response body.")
+                logger.warning(f"Ollama empty response | data keys={list(data.keys())}")
                 return FALLBACK_RESPONSE, latency
-
             logger.info(f"Ollama OK | model={self.model} | latency={latency}ms")
             return text, latency
-
         except (httpx.TimeoutException, httpx.ConnectError) as exc:
             latency = int((time.monotonic() - start) * 1000)
             logger.warning(f"Ollama unreachable after retries: {exc}")
             return FALLBACK_RESPONSE, latency
-
         except httpx.HTTPStatusError as exc:
             latency = int((time.monotonic() - start) * 1000)
-            logger.error(f"Ollama HTTP error {exc.response.status_code}: {exc}")
+            logger.error(f"Ollama HTTP {exc.response.status_code}: {exc.response.text[:200]}")
             return FALLBACK_RESPONSE, latency
-
         except Exception as exc:
             latency = int((time.monotonic() - start) * 1000)
             logger.error(f"Ollama unexpected error: {exc}")
             return FALLBACK_RESPONSE, latency
 
-    # ── Health check ───────────────────────────────────────────────────────────
+    async def warmup_model(self) -> bool:
+        """
+        Pre-load model into RAM at startup.
+        Uses a separate 60s-timeout client so it never blocks lifespan > 60s.
+        """
+        logger.info(f"Warming up model '{self.model}' into RAM…")
+        payload = {
+            "model":      self.model,
+            "prompt":     "Hello",
+            "stream":     False,
+            "keep_alive": "30m",
+            "options": {
+                "num_predict": 1,
+                "num_ctx":     128,
+            },
+        }
+        start = time.monotonic()
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(connect=5.0, read=60.0, write=10.0, pool=5.0)
+            ) as warmup_client:
+                resp = await warmup_client.post(
+                    f"{self.base_url}/api/generate", json=payload
+                )
+                resp.raise_for_status()
+            elapsed = int((time.monotonic() - start) * 1000)
+            logger.info(f"Model warm-up done in {elapsed}ms — requests will be fast now.")
+            return True
+        except Exception as exc:
+            logger.warning(f"Model warm-up failed (non-fatal): {exc}")
+            return False
 
     async def health_check(self) -> bool:
-        """
-        Quick probe — own 5s timeout, not the generation timeout.
-        Normalises model names: "phi3" matches "phi3:latest", "phi3:mini" etc.
-        Called ONCE at startup in lifespan — never per-request.
-        """
         try:
-            resp = await self.client.get(
-                f"{self.base_url}/api/tags",
-                timeout=5.0,
-            )
+            resp = await self.client.get(f"{self.base_url}/api/tags", timeout=5.0)
             resp.raise_for_status()
             models = [m["name"] for m in resp.json().get("models", [])]
-
-            def _base(name: str) -> str:
-                return name.split(":")[0].lower()
-
-            configured_base = _base(self.model)
-            available = any(
-                _base(m) == configured_base or m == self.model
-                for m in models
-            )
-
-            if not available:
-                logger.warning(
-                    f"Model '{self.model}' not found. "
-                    f"Available: {models}. Run: ollama pull {self.model}"
-                )
+            def _base(n): return n.split(":")[0].lower()
+            available = any(_base(m) == _base(self.model) or m == self.model for m in models)
+            if available:
+                logger.info(f"Ollama health OK | model={self.model}")
+                await self.warmup_model()
             else:
-                logger.info(f"Ollama health OK | model={self.model} available")
-
+                logger.warning(f"Model '{self.model}' not found. Available: {models}")
             return available
-
         except Exception as exc:
             logger.error(f"Ollama health check failed: {exc}")
             return False
 
 
-# Module-level singleton
 ollama = OllamaClient()

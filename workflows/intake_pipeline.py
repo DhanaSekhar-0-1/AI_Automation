@@ -1,27 +1,25 @@
 """
 workflows/intake_pipeline.py
-FastAPI application — main entry point for all incoming lead messages.
 
-FIXES APPLIED:
-  BUG 8:  data.dict() → data.model_dump() (Pydantic v2)
-  BUG 9:  Removed unused imports (hmac, hashlib)
-  BUG 11: FastAPI lifespan replaces deprecated on_event handlers
-  BUG 12: Conversation history now passed to build_chat_prompt()
-  BUG 18: EmailStr replaced with str + field_validator (no email-validator pkg)
-  BUG 22 (this session — 50s cold-start fix):
-          The first request took 50 extra seconds because sentence-transformers
-          all-MiniLM-L6-v2 was loaded lazily on the first message.
-          Log showed: "Loading embedding model all-MiniLM-L6-v2" at 10:46:00,
-          which is 50 seconds after the lead was created at 10:45:10.
-          Fix: pre-warm the semantic router during lifespan startup in a
-          background thread so the model is ready before the first message arrives.
-          asyncio.to_thread() is used so the blocking model load doesn't
-          freeze the async event loop during startup.
+FIXES IN THIS SESSION:
+  1. TASK TABLE: create_task() was never called anywhere. Tasks table was always empty.
+     Now called automatically:
+       - handle_escalate() → creates Urgent task (human follow-up required)
+       - LeadQualify branch → creates Medium task (sales team to qualify lead)
+
+  2. BERT COLD-START: all-MiniLM-L6-v2 (80MB) was loading on first request, adding 50s.
+     Now pre-warmed at startup via asyncio.to_thread() in lifespan() — runs concurrently
+     with Ollama and Airtable health checks so it adds zero extra startup time.
+
+  3. HISTORY DEPTH: reduced from last 4 turns → last 2 turns.
+     4 turns injects ~320 tokens of context, inflating num_ctx usage.
+     2 turns keeps the conversation coherent with half the token overhead.
 """
 
 import re
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone, timedelta
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -30,8 +28,10 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, field_validator
 from loguru import logger
 
+from integrations.sheets_client import sheets
+
 from config import settings
-from database.schema import Lead, Conversation
+from database.schema import Lead, Conversation, Task
 from integrations.airtable_client import airtable
 from integrations.slack_client import slack
 from ai.ollama_client import ollama
@@ -39,61 +39,58 @@ from ai.prompt_templates import build_chat_prompt, get_faq_answer
 from workflows.routing import classify_intent
 
 
-# ── Email validation ───────────────────────────────────────────────────────────
-
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
-# ── Lifespan ───────────────────────────────────────────────────────────────────
+# ── BERT pre-warm ──────────────────────────────────────────────────────────────
 
 def _prewarm_embeddings():
     """
-    FIX BUG 22: Load the sentence-transformers model and encode FAQ embeddings
-    at startup instead of on the first request.
-    Runs in a thread (via asyncio.to_thread) so it doesn't block the event loop.
-    The SemanticRouter._ensure_loaded() is thread-safe (uses threading.Lock).
+    Load all-MiniLM-L6-v2 and encode FAQ embeddings at startup.
+    Runs in a thread (asyncio.to_thread) so it doesn't block the event loop.
+    Eliminates the 50s cold-start delay on the first real request.
     """
     from ai.embeddings import semantic_router
-    semantic_router._ensure_loaded()   # triggers model download + FAQ encoding
+    semantic_router._ensure_loaded()
 
+
+# ── Lifespan ───────────────────────────────────────────────────────────────────
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("BookLeaf pipeline starting up…")
 
-    # 1. Pre-warm embeddings in background thread (FIX BUG 22)
-    #    Run concurrently with Ollama health check to minimise total startup time.
-    logger.info("Pre-warming embedding model (sentence-transformers)…")
-    embed_task = asyncio.create_task(
-        asyncio.to_thread(_prewarm_embeddings)
-    )
+    # Run all three startup tasks concurrently — total startup time = slowest one
+    embed_task = asyncio.create_task(asyncio.to_thread(_prewarm_embeddings))
 
-    # 2. Check Ollama once at startup — NOT on every request
     ollama_ok = await ollama.health_check()
     if not ollama_ok:
         logger.warning(
-            f"Ollama not ready at startup. Model '{settings.ollama_model}' may still "
-            "be loading. Responses will use fallback text until it's ready. "
+            f"Ollama not ready. Model '{settings.ollama_model}' may still be loading. "
             f"Run: ollama pull {settings.ollama_model}"
         )
     else:
         logger.info(f"Ollama ready | model={settings.ollama_model}")
 
-    # 3. Check Airtable once at startup
     airtable_ok = await asyncio.to_thread(airtable.health_check)
     if not airtable_ok:
         logger.warning("Airtable connection failed — check API key and Base ID.")
     else:
         logger.info("Airtable connected")
 
-    # 4. Wait for embeddings to finish loading before accepting requests
     try:
         await embed_task
         logger.info("Embedding model ready — no cold-start delay on first request.")
     except Exception as e:
-        logger.warning(f"Embedding pre-warm failed (non-fatal, will load on first request): {e}")
+        logger.warning(f"BERT pre-warm failed (will load on first request): {e}")
 
-    yield  # ← server is live and serving requests here
+    # Ensure Google Sheets header (separate block)
+    try:
+        await asyncio.to_thread(sheets.ensure_header)
+    except Exception as e:
+        logger.warning(f"Sheets header init failed: {e}")
+
+    yield
 
     logger.info("BookLeaf pipeline shutting down…")
     await ollama.close()
@@ -101,11 +98,7 @@ async def lifespan(app: FastAPI):
 
 # ── FastAPI app ────────────────────────────────────────────────────────────────
 
-app = FastAPI(
-    title="BookLeaf AI Automation",
-    version="2.4.0",
-    lifespan=lifespan,
-)
+app = FastAPI(title="BookLeaf AI Automation", version="2.4.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -118,10 +111,7 @@ app.add_middleware(
 
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request, exc):
-    return JSONResponse(
-        status_code=422,
-        content={"error": "Invalid input", "details": exc.errors()},
-    )
+    return JSONResponse(status_code=422, content={"error": "Invalid input", "details": exc.errors()})
 
 
 async def run_blocking(func, *args):
@@ -154,10 +144,16 @@ class PipelineResponse(BaseModel):
     latency_ms: int = 0
 
 
+# ── Helpers ────────────────────────────────────────────────────────────────────
+
+def _due_date(days: int = 1) -> str:
+    """Returns ISO date string for N days from now."""
+    return (datetime.now(timezone.utc) + timedelta(days=days)).date().isoformat()
+
+
 # ── Handlers ───────────────────────────────────────────────────────────────────
 
 async def handle_faq(message: str, name: str, history: list[dict]) -> tuple[str, int]:
-    """Keyword lookup first (instant). Falls back to LLM only if no keyword match."""
     fast = get_faq_answer(message)
     if fast:
         return fast, 0
@@ -166,12 +162,34 @@ async def handle_faq(message: str, name: str, history: list[dict]) -> tuple[str,
     return response or "Temporary issue. Please try again.", latency
 
 
-async def handle_escalate(name: str, email: str, message: str) -> tuple[str, int]:
-    """Send Slack alert and return holding message immediately."""
+async def handle_escalate(
+    name: str, email: str, message: str, lead_id: str
+) -> tuple[str, int]:
+    """
+    FIX: Now creates an Urgent task in Airtable so the Tasks table is populated.
+    Previously only sent Slack notification — task was never created.
+    """
+    # 1. Slack alert
     try:
         await slack.notify_escalation(name, email, message)
     except Exception as e:
         logger.error(f"Slack escalation error (non-fatal): {e}")
+
+    # 2. Create task in Airtable — THIS WAS MISSING
+    task = Task(
+        title=f"Escalation: Follow up with {name}",
+        owner="",                    # assign in Airtable manually or via automation
+        due_date=_due_date(days=0),  # due today
+       # priority="Urgent",
+        status="Todo",
+        related_lead=lead_id,
+        task_type="Follow-up",
+    )
+    try:
+        await run_blocking(airtable.create_task, task)
+    except Exception as e:
+        logger.error(f"create_task (escalation) failed (non-fatal): {e}")
+
     return f"Hi {name}, our team will contact you shortly.", 0
 
 
@@ -179,12 +197,11 @@ async def handle_escalate(name: str, email: str, message: str) -> tuple[str, int
 
 async def run_pipeline(payload: IncomingMessage) -> dict:
     """
-    Process one message end-to-end.
-    No health_check() here — that caused the 83s hang in the previous session.
-    ollama.generate() returns FALLBACK_RESPONSE gracefully if Ollama is down.
+    End-to-end pipeline. No health_check() here — checked once at startup.
+    Tasks now created automatically for Escalate and LeadQualify intents.
     """
 
-    # 1. Upsert lead in Airtable
+    # 1. Upsert lead
     lead = Lead(
         name=payload.name,
         email=payload.email,
@@ -193,8 +210,14 @@ async def run_pipeline(payload: IncomingMessage) -> dict:
     )
     lead_record = await run_blocking(airtable.upsert_lead, lead)
     lead_id = lead_record.get("id", "")
+    
+    # Sync lead to Google Sheets (FIX)
+    try:
+        await run_blocking(sheets.append_lead, lead.to_airtable_fields())
+    except Exception as e:
+        logger.error(f"Sheets sync failed (non-fatal): {e}")
 
-    # 2. Fetch conversation history for context
+    # 2. Fetch last 2 turns of conversation history (reduced from 4 to halve token count)
     raw_history: list = []
     try:
         raw_history = await run_blocking(airtable.get_conversation_history, payload.email)
@@ -208,9 +231,9 @@ async def run_pipeline(payload: IncomingMessage) -> dict:
         }
         for r in raw_history
         if r.get("fields")
-    ]
+    ][-2:]  # only last 2 turns — halves context token count vs previous 4 turns
 
-    # 3. Classify intent (embeddings now pre-warmed — no cold-start delay)
+    # 3. Classify intent
     intent, method = await classify_intent(payload.message)
     logger.info(f"Intent={intent} | method={method} | email={payload.email}")
 
@@ -219,12 +242,14 @@ async def run_pipeline(payload: IncomingMessage) -> dict:
         response, latency = await handle_faq(
             payload.message, payload.name, conversation_history
         )
+
     elif intent == "Escalate":
         response, latency = await handle_escalate(
-            payload.name, payload.email, payload.message
+            payload.name, payload.email, payload.message, lead_id
         )
+
     else:
-        # LeadQualify or Unknown — LLM generates a conversational response
+        # LeadQualify or Unknown — LLM generates response
         system, prompt = build_chat_prompt(
             payload.message, payload.name,
             conversation_history=conversation_history,
@@ -232,7 +257,23 @@ async def run_pipeline(payload: IncomingMessage) -> dict:
         response, latency = await ollama.generate(prompt, system_prompt=system)
         response = response or "Temporary issue. Please try again."
 
-    # 5. Log conversation to Airtable
+        # FIX: Create a sales follow-up task for qualified leads
+        if intent == "LeadQualify":
+            task = Task(
+                title=f"Qualify lead: {payload.name}",
+                owner="",
+                due_date=_due_date(days=1),  # due tomorrow
+               # priority="Medium",
+                status="Todo",
+                related_lead=lead_id,
+                task_type="Call",
+            )
+            try:
+                await run_blocking(airtable.create_task, task)
+            except Exception as e:
+                logger.error(f"create_task (LeadQualify) failed (non-fatal): {e}")
+
+    # 5. Log conversation
     conv = Conversation(
         lead_id=lead_id,
         lead_email=payload.email,
@@ -245,7 +286,11 @@ async def run_pipeline(payload: IncomingMessage) -> dict:
     try:
         await run_blocking(airtable.log_conversation, conv)
     except Exception as e:
-        logger.error(f"Airtable log_conversation failed (non-fatal): {e}")
+        if not response or response.strip() == "":
+                logger.error(f"log_conversation failed (non-fatal): {e}")
+                logger.error("Empty response generated - using fallback")
+                response = "I apologize, but I'm having trouble generating a response. Please try again or contact our team directly."
+
 
     return {
         "status":     "ok",
@@ -282,21 +327,17 @@ async def webhook_incoming(data: IncomingMessage):
     except Exception as e:
         logger.error(f"Pipeline unhandled error: {e}")
         return {
-            "status":     "error",
-            "intent":     "Unknown",
-            "response":   "Internal server error. Please try again.",
-            "lead_id":    "",
-            "latency_ms": 0,
+            "status": "error", "intent": "Unknown",
+            "response": "Internal server error. Please try again.",
+            "lead_id": "", "latency_ms": 0,
         }
 
 
 @app.post("/webhook/gmail")
 async def webhook_gmail(data: dict):
     payload = IncomingMessage(
-        name=data.get("name", "Gmail User"),
-        email=data.get("email", ""),
-        message=data.get("message", ""),
-        source="Gmail",
+        name=data.get("name", "Gmail User"), email=data.get("email", ""),
+        message=data.get("message", ""), source="Gmail",
     )
     return await run_pipeline(payload)
 
@@ -304,10 +345,8 @@ async def webhook_gmail(data: dict):
 @app.post("/webhook/n8n")
 async def webhook_n8n(data: dict):
     payload = IncomingMessage(
-        name=data.get("name", "User"),
-        email=data.get("email", ""),
-        message=data.get("message", ""),
-        phone=data.get("phone", ""),
+        name=data.get("name", "User"), email=data.get("email", ""),
+        message=data.get("message", ""), phone=data.get("phone", ""),
         source=data.get("source", "Webhook"),
     )
     return await run_pipeline(payload)

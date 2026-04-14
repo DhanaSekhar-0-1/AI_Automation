@@ -6,23 +6,9 @@ Run:
   python ui/app.py
   Open http://localhost:7860 — FastAPI must be running first.
 
-GRADIO 6.0 BREAKING CHANGES FIXED:
-  1. theme= parameter moved from gr.Blocks() → launch()
-     Gradio 6.0 raises UserWarning and ignores theme in Blocks constructor.
-
-  2. gr.Chatbot(type="tuples") → REMOVED in Gradio 6.0
-     Gradio 6.0 dropped the tuple format entirely. Chatbot now only accepts
-     the messages format (list of dicts).
-
-  3. History format changed completely:
-     OLD (Gradio 4.x tuples):
-       history.append((user_msg, bot_msg))
-
-     NEW (Gradio 6.0 messages):
-       history.append({"role": "user",      "content": user_msg})
-       history.append({"role": "assistant", "content": bot_msg})
-
-  All history.append() calls — including error messages — updated to this format.
+NOTE: Written for Gradio 4.x (gradio==4.36.1).
+History format is list of [user_msg, bot_msg] pairs (tuples/lists),
+NOT the dict format used in Gradio 5+/6+.
 """
 
 import httpx
@@ -42,10 +28,10 @@ def chat(
     email: str,
 ) -> tuple[list, str]:
     """
-    Synchronous httpx.Client — no asyncio conflict with Gradio 6.0 event loop.
+    Synchronous httpx.Client — no asyncio conflict with Gradio event loop.
 
-    history is list[dict] in Gradio 6.0 messages format:
-      [{"role": "user", "content": "..."}, {"role": "assistant", "content": "..."}]
+    history is list of [user_msg, bot_msg] pairs for Gradio 4.x:
+      [[user1, bot1], [user2, bot2], ...]
     """
     if not message.strip():
         return history, ""
@@ -57,12 +43,13 @@ def chat(
         "source":  "Form",
     }
 
-    # Always add user message first so it appears even if the request fails
-    history.append({"role": "user", "content": message.strip()})
-
     try:
         with httpx.Client(timeout=UI_TIMEOUT_SECONDS) as client:
             resp = client.post(WEBHOOK_URL, json=payload)
+
+            logger.info(f"Response status: {resp.status_code}")
+            logger.info(f"Response body: {resp.text[:500]}")
+
             resp.raise_for_status()
             data = resp.json()
 
@@ -73,47 +60,36 @@ def chat(
         latency_str = f"{latency_ms / 1000:.1f}s" if latency_ms >= 1000 else f"{latency_ms}ms"
         badge       = f"\n\n`[intent: {intent} | {latency_str}]`"
 
-        history.append({"role": "assistant", "content": response + badge})
+        history.append([message.strip(), response + badge])
 
     except httpx.ConnectError:
-        history.append({
-            "role": "assistant",
-            "content": (
-                "⚠️ Cannot reach the pipeline server.\n\n"
-                "Start it in a separate terminal:\n"
-                "```\nuvicorn workflows.intake_pipeline:app --reload\n```"
-            ),
-        })
+        history.append([message.strip(), (
+            "⚠️ Cannot reach the pipeline server.\n\n"
+            "Start it in a separate terminal:\n"
+            "```\nuvicorn workflows.intake_pipeline:app --reload\n```"
+        )])
 
     except httpx.TimeoutException:
-        history.append({
-            "role": "assistant",
-            "content": (
-                f"⚠️ Request timed out after {UI_TIMEOUT_SECONDS}s.\n\n"
-                "The model is still generating. Try:\n"
-                "- Wait 30s and send again (model may still be loading into RAM)\n"
-                "- Check the pipeline terminal for progress logs"
-            ),
-        })
+        history.append([message.strip(), (
+            f"⚠️ Request timed out after {UI_TIMEOUT_SECONDS}s.\n\n"
+            "The model is still generating. Try:\n"
+            "- Wait 30s and send again (model may still be loading into RAM)\n"
+            "- Check the pipeline terminal for progress logs"
+        )])
 
     except httpx.HTTPStatusError as exc:
-        history.append({
-            "role": "assistant",
-            "content": f"⚠️ Server error {exc.response.status_code}\n\n`{exc.response.text[:300]}`",
-        })
+        history.append([message.strip(),
+            f"⚠️ Server error {exc.response.status_code}\n\n`{exc.response.text[:300]}`"
+        ])
 
     except Exception as exc:
         logger.error(f"UI unexpected error: {exc}")
-        history.append({
-            "role": "assistant",
-            "content": f"⚠️ Unexpected error: {exc}",
-        })
+        history.append([message.strip(), f"⚠️ Unexpected error: {exc}"])
 
     return history, ""
 
 
 def build_ui() -> gr.Blocks:
-    # Gradio 6.0: theme= removed from gr.Blocks() → passed to launch() instead
     with gr.Blocks(title="BookLeaf AI Automation — Test UI") as demo:
 
         gr.Markdown(
@@ -152,7 +128,7 @@ def build_ui() -> gr.Blocks:
                 )
 
             with gr.Column(scale=3):
-                # Gradio 6.0: type="tuples" removed — messages format is the only format
+                # Gradio 4.x: default chatbot uses [user, bot] tuple/list pairs
                 chatbot = gr.Chatbot(
                     label="Conversation",
                     height=460,
@@ -181,7 +157,6 @@ def build_ui() -> gr.Blocks:
 
 
 if __name__ == "__main__":
-    # Gradio 6.0: theme= moved here from gr.Blocks()
     build_ui().launch(
         server_name="0.0.0.0",
         server_port=7860,

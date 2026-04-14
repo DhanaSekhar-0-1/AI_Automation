@@ -45,11 +45,22 @@ cp .env.example .env
 ### 3. Start services
 
 ```bash
-# Start N8N + Ollama via Docker
-docker compose up n8n ollama -d
+# Start N8N
+cmd: n8n start
 
-# Pull the AI model (first time only, ~4GB)
-bash scripts/pull_models.sh
+# install dependenceis
+ps: pip install -r requirements.txt
+
+# connect with google api 
+ps: python scripts/health_check.py --auth-gmail
+
+it will take to browser and make a request then developer(me) give privilages to access and
+generate token.json file and place on root folder
+
+# run fast api & grade ui with support of setup_windows.psl
+go to root folder
+ps: .\start_pipeline.ps
+ps: .\start_grade_ui.ps
 
 # Check everything is healthy
 python scripts/health_check.py
@@ -101,8 +112,6 @@ bookleaf_ai_automation/
 ├── tests/            — pytest test suite (fully mocked)
 ├── scripts/          — setup.sh, health_check.py, pull_models.sh
 ├── docs/             — handover docs for non-technical stakeholders
-├── docker-compose.yml
-├── Dockerfile
 └── requirements.txt
 ```
 
